@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+set -u
+
+# Safer suspend workaround for Intel/T2 MacBooks.
+# Goal: deep sleep, safe apple_bce unload/reload, and avoid the Touch Bar
+# HID keyboard driver binding before the Touch Bar backlight/control device.
+
+USER_NAME="mo"
+USER_ID="1000"
+RUNTIME_DIR="/run/user/${USER_ID}"
+LOG_TAG="t2-suspend-fix"
+
+log() {
+  logger -t "$LOG_TAG" -- "$*" || true
+}
+
+user_systemctl() {
+  runuser -u "$USER_NAME" -- env XDG_RUNTIME_DIR="$RUNTIME_DIR" systemctl --user "$@"
+}
+
+hid_autoprobe() {
+  if [ -w /sys/bus/hid/drivers_autoprobe ]; then
+    echo "$1" > /sys/bus/hid/drivers_autoprobe
+  fi
+}
+
+save_brightness() {
+  mkdir -p /run/t2-suspend-fix
+  [ -r /sys/class/leds/:white:kbd_backlight/brightness ] \
+    && cat /sys/class/leds/:white:kbd_backlight/brightness > /run/t2-suspend-fix/kbd_backlight || true
+  [ -r /sys/class/backlight/appletb_backlight/brightness ] \
+    && cat /sys/class/backlight/appletb_backlight/brightness > /run/t2-suspend-fix/appletb_backlight || true
+}
+
+restore_brightness() {
+  if [ -r /run/t2-suspend-fix/kbd_backlight ] && [ -w /sys/class/leds/:white:kbd_backlight/brightness ]; then
+    cat /run/t2-suspend-fix/kbd_backlight > /sys/class/leds/:white:kbd_backlight/brightness || true
+  fi
+  if [ -r /run/t2-suspend-fix/appletb_backlight ] && [ -w /sys/class/backlight/appletb_backlight/brightness ]; then
+    cat /run/t2-suspend-fix/appletb_backlight > /sys/class/backlight/appletb_backlight/brightness || true
+  elif [ -w /sys/class/backlight/appletb_backlight/brightness ]; then
+    echo 2 > /sys/class/backlight/appletb_backlight/brightness || true
+  fi
+}
+
+turn_off_backlights_for_sleep() {
+  # These devices are behind apple_bce. If we unload apple_bce while the LEDs
+  # are on, the hardware may keep the previous brightness throughout sleep.
+  [ -w /sys/class/leds/:white:kbd_backlight/brightness ] \
+    && echo 0 > /sys/class/leds/:white:kbd_backlight/brightness || true
+  [ -w /sys/class/backlight/appletb_backlight/brightness ] \
+    && echo 0 > /sys/class/backlight/appletb_backlight/brightness || true
+}
+
+hid_device_for_usb_iface() {
+  # $1 = HID glob, e.g. 0003:05AC:8102.*
+  # $2 = USB interface path fragment, e.g. /7-7:1.0/
+  local d real
+  for d in /sys/bus/hid/devices/$1; do
+    [ -e "$d" ] || continue
+    real="$(readlink -f "$d" 2>/dev/null || true)"
+    case "$real" in
+      *"$2"*) basename "$d"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+wait_for_hid_device() {
+  # $1 glob, $2 path fragment, $3 attempts
+  local i dev
+  for i in $(seq 1 "$3"); do
+    dev="$(hid_device_for_usb_iface "$1" "$2" || true)"
+    if [ -n "$dev" ]; then
+      printf '%s\n' "$dev"
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
+probe_hid() {
+  local dev="$1"
+  [ -n "$dev" ] || return 0
+  [ -e "/sys/bus/hid/devices/$dev/driver" ] && return 0
+  echo "$dev" > /sys/bus/hid/drivers_probe || true
+}
+
+probe_remaining_hid() {
+  local d dev
+  for d in /sys/bus/hid/devices/*; do
+    [ -e "$d" ] || continue
+    [ -e "$d/driver" ] && continue
+    dev="$(basename "$d")"
+    echo "$dev" > /sys/bus/hid/drivers_probe || true
+  done
+}
+
+pre_suspend() {
+  log "pre: forcing deep mem_sleep and unloading apple_bce safely"
+
+  # s2idle hung this machine; always force S3/deep before suspend.
+  if [ -w /sys/power/mem_sleep ]; then
+    echo deep > /sys/power/mem_sleep || true
+  fi
+
+  save_brightness
+  turn_off_backlights_for_sleep
+
+  user_systemctl stop pipewire-pulse.socket pipewire.socket wireplumber.service pipewire-pulse.service pipewire.service || true
+  sleep 1
+
+  # Keep HID drivers from binding too early when apple_bce is reloaded after resume.
+  hid_autoprobe 0
+
+  if ! modprobe -r apple_bce; then
+    log "pre: failed to unload apple_bce; restoring HID autoprobe"
+    hid_autoprobe 1
+    exit 1
+  fi
+
+  log "pre: apple_bce unloaded"
+}
+
+post_resume() {
+  local tb_bl tb_kbd
+  log "post: reloading apple_bce with controlled HID probe order"
+
+  # Make sure this is restored even if probing below fails.
+  trap 'hid_autoprobe 1' EXIT
+
+  hid_autoprobe 0
+  modprobe apple_bce
+
+  # Wait for the two Touch Bar HID devices to exist on the HID bus.
+  tb_bl="$(wait_for_hid_device '0003:05AC:8102.*' '/7-7:1.0/' 100 || true)"
+  tb_kbd="$(wait_for_hid_device '0003:05AC:8302.*' '/7-6:1.0/' 100 || true)"
+
+  modprobe hid_appletb_bl || true
+  modprobe hid_appletb_kbd || true
+
+  # Re-enable probing, but manually probe Touch Bar backlight first, then keyboard.
+  hid_autoprobe 1
+
+  if [ -n "$tb_bl" ]; then
+    log "post: probing Touch Bar backlight HID $tb_bl"
+    probe_hid "$tb_bl"
+  else
+    log "post: Touch Bar backlight HID was not found"
+  fi
+
+  # Give /sys/class/backlight/appletb_backlight time to appear before probing kbd.
+  for _ in $(seq 1 50); do
+    [ -e /sys/class/backlight/appletb_backlight ] && break
+    sleep 0.1
+  done
+
+  if [ -n "$tb_kbd" ]; then
+    log "post: probing Touch Bar keyboard HID $tb_kbd"
+    probe_hid "$tb_kbd"
+  else
+    log "post: Touch Bar keyboard HID was not found"
+  fi
+
+  probe_remaining_hid
+  restore_brightness
+
+  sleep 1
+  user_systemctl start pipewire.socket pipewire-pulse.socket pipewire.service wireplumber.service pipewire-pulse.service || true
+
+  # UPower provides PowerDevil's keyboard-backlight backend. apple_bce removal
+  # destroys and recreates /sys/class/leds/:white:kbd_backlight, and UPower can
+  # keep a stale handle/path, causing "writing '<value>' to device failed".
+  # Restart UPower after the recreated LED exists; PowerDevil picks up the
+  # corrected UPower state without needing a full PowerDevil restart.
+  log "post: restarting UPower"
+  systemctl try-restart upower.service || true
+
+  log "post: done"
+}
+
+case "${1:-}" in
+  pre) pre_suspend ;;
+  post) post_resume ;;
+  *) echo "Usage: $0 pre|post" >&2; exit 2 ;;
+esac

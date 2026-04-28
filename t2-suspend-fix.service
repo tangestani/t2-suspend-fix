@@ -1,0 +1,15 @@
+[Unit]
+Description=Safer Apple BCE / Touch Bar suspend workaround
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/t2-suspend-fix pre
+ExecStop=/usr/local/sbin/t2-suspend-fix post
+TimeoutStartSec=30
+TimeoutStopSec=45
+
+[Install]
+WantedBy=sleep.target
